@@ -1,4 +1,4 @@
-name: Auto Sync Fork
+name: Katalogupdates zur Freigabe
 
 on:
   schedule:
@@ -7,16 +7,98 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: katalog-vorschlag
+  cancel-in-progress: false
 
 jobs:
-  sync:
+  check:
+    if: github.repository == 'imnoth-alt/flipper-zero-tonies' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - name: Sync with original repository
+      - name: Änderungen prüfen und zur Entscheidung vorlegen
+        shell: python
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          gh api --method POST \
-            "repos/$GITHUB_REPOSITORY/merge-upstream" \
-            -f branch="$BRANCH"
+          import json
+          import os
+          import subprocess
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          owner = os.environ["GITHUB_REPOSITORY_OWNER"]
+          api = "repos/" + repo
+          prefix = "katalog-vorschlag/"
+
+          def run(*cmd):
+              return subprocess.check_output(cmd, text=True).strip()
+
+          def github(path, *fields):
+              args = ["gh", "api", api + path]
+              for field in fields:
+                  args.extend(["-F" if field.startswith("assignees[]=") else "-f", field])
+              return json.loads(run(*args))
+
+          # Keine Dateien aus dem Original ausführen oder auf master schreiben.
+          run("git", "init", "-q")
+          run("git", "fetch", "-q", "--no-tags", "https://github.com/" + repo + ".git",
+              "refs/heads/master:refs/remotes/fork/master")
+          run("git", "fetch", "-q", "--no-tags", "https://github.com/nortakales/flipper-zero-tonies.git",
+              "refs/heads/master:refs/remotes/original/master")
+          base = "refs/remotes/fork/master"
+          tip = run("git", "rev-parse", "refs/remotes/original/master")
+          common = run("git", "merge-base", base, tip)
+          if common == tip:
+              print("Der Katalog ist aktuell.")
+              raise SystemExit(0)
+
+          branch = prefix + tip
+          pending = github("/pulls?state=open&base=master&per_page=100")
+          if any(pr["head"]["label"].startswith(owner + ":" + prefix) for pr in pending):
+              print("Es liegt bereits ein Vorschlag vor.")
+              raise SystemExit(0)
+          if github("/pulls?state=all&head=" + owner + "%3A" + branch.replace("/", "%2F")):
+              print("Über diesen Stand wurde bereits entschieden.")
+              raise SystemExit(0)
+
+          summary = run("git", "diff", "--shortstat", common, tip)
+          if not summary:
+              print("Keine Dateiänderungen.")
+              raise SystemExit(0)
+          title = "Katalogupdate prüfen (" + tip[:12] + ")"
+          url = "https://github.com/" + repo + "/compare/master..." + branch
+          body = (summary + "\n\n[Änderungen ansehen](" + url + ")\n\n"
+                  "**Übernehmen:** Merge pull request → Confirm merge. Bitte einen Merge-Commit wählen.\n\n"
+                  "**Ablehnen:** Close pull request. Ein späterer Stand kann abgelehnte Änderungen erneut enthalten.")
+          settings = github("")
+          if settings["has_issues"]:
+              issues = github("/issues?state=all&per_page=100")
+              if any(i["title"] == title and "pull_request" not in i for i in issues):
+                  print("Zu diesem Stand gibt es bereits eine Benachrichtigung.")
+                  raise SystemExit(0)
+
+          # Nur einen neuen Vorschlagsbranch anlegen. Bestehende Branches niemals verschieben.
+          refs = github("/git/matching-refs/heads/" + branch)
+          if refs:
+              if len(refs) != 1 or refs[0]["object"]["sha"] != tip:
+                  raise RuntimeError("Der Vorschlagsbranch hat einen unerwarteten Stand.")
+          else:
+              run("gh", "auth", "setup-git", "--hostname", "github.com")
+              run("git", "push", "https://github.com/" + repo + ".git", tip + ":refs/heads/" + branch)
+
+          try:
+              pr = github("/pulls", "base=master", "head=" + branch, "title=" + title, "body=" + body)
+          except subprocess.CalledProcessError:
+              print("Pull Request manuell erstellen: " + url + "?expand=1")
+              if not settings["has_issues"]:
+                  raise
+              message = (summary + "\n\n[Übernehmen – Pull Request erstellen](" + url +
+                         "?expand=1) und den Merge bestätigen.\n\n**Ablehnen:** Dieses Issue schließen.")
+              github("/issues", "title=" + title, "body=" + message, "assignees[]=" + owner)
+          else:
+              print(pr["html_url"])
+              github("/issues/" + str(pr["number"]) + "/assignees", "assignees[]=" + owner)
