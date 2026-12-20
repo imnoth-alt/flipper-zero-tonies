@@ -1,0 +1,22 @@
+name: Auto Sync Fork
+
+on:
+  schedule:
+    - cron: '15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sync with original repository
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          gh api --method POST \
+            "repos/$GITHUB_REPOSITORY/merge-upstream" \
+            -f branch="$BRANCH"
